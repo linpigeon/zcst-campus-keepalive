@@ -1,0 +1,10 @@
+# 本地配置与运行状态
+config.env
+state
+*.log
+*.bak-*
+
+# 私人证书（自签 CA / mkcert 根证书），不入库
+*.crt
+*.key
+*.pem

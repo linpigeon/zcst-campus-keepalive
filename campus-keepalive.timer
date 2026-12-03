@@ -1,0 +1,11 @@
+[Unit]
+Description=Run campus keepalive every minute
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=60s
+AccuracySec=5s
+Unit=campus-keepalive.service
+
+[Install]
+WantedBy=timers.target

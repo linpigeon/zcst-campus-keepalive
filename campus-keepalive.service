@@ -1,0 +1,12 @@
+[Unit]
+Description=Campus network keepalive (Dr.COM ePortal quickauth)
+Documentation=https://github.com/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=CAMPUS_CONF=/etc/campus-keepalive/config.env
+ExecStart=/opt/campus-keepalive/campus-keepalive.sh
+Nice=10
+TimeoutStartSec=120
