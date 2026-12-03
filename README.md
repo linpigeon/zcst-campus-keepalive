@@ -1,12 +1,16 @@
 # 珠海科技学院校园网保活
 
-跑在香橙派（`orangepizero3`）上的校园网（城市热点 Dr.COM ePortal）自动保活脚本：
-systemd timer 每分钟探测一次，掉线即用 HTTP 参数里的 `mac` 自动重新认证，
-并把「掉线 / 恢复 / 登录失败 / 心跳缺失」推到手机。
+跑在香橙派（`orangepizero3`）上的校园网（城市热点 Dr.COM ePortal）自动保活脚本。
+systemd timer 每分钟探测一次网络状态，认证失效就自动重新登录，
+并把「离线 / 恢复 / 登录失败 / 心跳缺失」等事件推到手机。
 
-写这个是因为：校园网只认一个设备，宿舍路由器克隆了笔记本网卡 MAC 去过认证，
+背景：校园网只认一个设备，宿舍路由器克隆了笔记本网卡 MAC 去过认证，
 一旦门户把会话踢掉（或路由器重启），宿舍所有设备就一起断网，而人往往不在现场。
-让一台常开的小机器替路由器「续命」，比每天手动点认证页靠谱。
+让一台常开的小机器（下称「保活机」）替路由器「续命」——不改网卡 MAC，
+仅凭认证 URL 里的 `mac` 参数就能重新登录，比每天手动点认证页靠谱。
+
+本文区分两种故障状态：**离线** = 认证失效，请求被 302 到门户，脚本可自动重登恢复；
+**不可达** = 网络本身不通，探测无响应，多为路由器/LAN 故障，脚本只能退避等待并告警。
 
 ## 为什么这样设计
 
@@ -15,7 +19,7 @@ systemd timer 每分钟探测一次，掉线即用 HTTP 参数里的 `mac` 自�
 | 只靠 HTTP 参数里的 `mac` 就能认证，不改网卡 MAC | 实测 `quickauth.do` 仅带 URL 里的 `mac` 即返回 `code 0` |
 | 保活用「定时重登录」而不是 `reauth.do` | 实测已登录时 `reauth.do` 返回 `code 242 校园网在线账号匹配失败`；而 `quickauth.do` 幂等，在线重复登录不断网 |
 | 探测用 `http://1.1.1.1/` 裸 IP，不用域名 | 离线时校园网劫持 DNS（域名会被解析到 `3.3.3.3`），域名探测不可靠 |
-| HTTP 探测无响应时用 ICMP 探网关做二次判断 | 只看 HTTP 超时分不清「认证失效」和「路由器掉线」：网关可达=按掉线重认证，网关不可达=退避等待 |
+| HTTP 探测无响应时用 ICMP 探网关做二次判断 | 只看 HTTP 超时分不清「离线」和「不可达」：网关可达=按离线重认证，网关不可达=退避等待 |
 | 离线判据看 302 的 `Location` 是否含 `portalScript.do` | 在线 301 到 https://1.1.1.1/，离线 302 到门户 `portalScript.do` 并带当前 `wlanuserip` |
 | 每轮从 302 里现取 `wlanuserip/wlanacname/mac/vlan` | `wlanuserip` 是 NAT 后的出口地址，会变；写死会失效 |
 | 绑定源地址 `--interface eth0` | 机器上可能有 VPN/隧道虚拟网卡，不绑定可能走错出口 |
@@ -75,14 +79,14 @@ systemctl list-timers campus-keepalive.timer --no-pager
 | `WLANUSERIP` | 空 | 当前出口地址；正常会自动发现，只有「一直在线没见过 302」时才需要填 |
 | `IFACE` | `eth0` | 绑定源地址的网卡 |
 | `PROBE_URL` / `PROBE_TIMEOUT` | `http://1.1.1.1/` / `5` | 探测地址（裸 IP，避免 DNS 劫持）与超时 |
-| `PROBE_URL_ALT` | 空 | 备用探测地址（裸 IP），主地址无响应时复核，防单点被墙误判 |
-| `PING_CHECK` | `1` | HTTP 探测无响应时是否用 ICMP 探网关来区分「认证失效 / 路由器掉线」 |
+| `PROBE_URL_ALT` | 空 | 备用探测地址（裸 IP），主地址无响应时复核，防止单一探测点被拦截导致误判 |
+| `PING_CHECK` | `1` | HTTP 探测无响应时是否用 ICMP 探网关来区分「离线 / 不可达」 |
 | `PING_TARGET` | 空 | ICMP 目标，空=自动取默认路由网关 |
 | `REFRESH_INTERVAL` | `1800` | 在线时每 N 秒重登录一次续期，`0` 关闭 |
 | `ALERT_TYPE` / `ALERT_URL` | `none` | `bark` / `kuma` / `webhook` / `cmd` |
 | `ALERT_HEARTBEAT_URL` | 空 | 可选，每轮在线时 ping 一次（Kuma Push 死信告警）；只填 token 路径，脚本自动拼 `?status=up&msg=在线(出口IP)&ping=` |
 | `ALERT_CONNECT_TO` | 空 | 可选，`curl --connect-to` 格式，把告警连接改写到本地转发端口（Kuma 在内网/隧道后时用） |
-| `ALERT_COOLDOWN` | `1800` | 同类告警最短间隔，防轰炸 |
+| `ALERT_COOLDOWN` | `1800` | 同类告警最短间隔，避免重复刷屏 |
 
 ## 运行逻辑（每分钟一轮）
 
@@ -100,15 +104,15 @@ systemctl list-timers campus-keepalive.timer --no-pager
 
 ## 告警说明（重要）
 
-- **路由器正常、只是校园网认证掉了**：小机器有网，`bark/webhook/kuma` 能立刻推到手机。
-- **路由器整机掉线/断电**：小机器也断网，它**没法外发告警**——这是拓扑决定的，
+- **路由器正常、只是认证失效（离线）**：保活机有网，`bark/webhook/kuma` 能立刻推到手机。
+- **路由器整机掉线/断电（不可达）**：保活机也断网，它**没法外发告警**——这是拓扑决定的，
   任何跑在这台机器上的程序都做不到。想覆盖这种场景，用 `ALERT_HEARTBEAT_URL`
   指向 Uptime Kuma 的 Push 监控地址，心跳缺失由 Kuma 服务器侧报警。
-- 恢复后的补发：掉线期间写入 `pending-alert` 的告警，会在恢复后统一补发。
+- 恢复后的补发：断网期间写入 `pending-alert` 的告警，会在恢复后统一补发。
 
 ### 接 Uptime Kuma（Kuma 在异地内网时）
 
-如果 Kuma 与保活机器不在同一可达网络（例如 Kuma 在另一个内网、只能经 EasyTier/WireGuard
+如果 Kuma 与保活机不在同一可达网络（例如 Kuma 在另一个内网、只能经 EasyTier/WireGuard
 这类组网访问），有两个选择：
 
 1. **直接可达**：`ALERT_TYPE=kuma` + `ALERT_URL=<push 地址>` 即可。
@@ -119,7 +123,7 @@ systemctl list-timers campus-keepalive.timer --no-pager
 宿主机 127.0.0.1:18443 --(docker 发布)--> 容器内 EasyTier --(组网隧道)--> <kuma-host>:443
 ```
 
-注意：**不要**直接在宿主机起 tun。如果保活机器自己也处在与 Kuma 相同的内网网段，
+注意：**不要**直接在宿主机起 tun。如果保活机自己也处在与 Kuma 相同的内网网段，
 宿主机 tun 会抢走该网段路由，把 SSH 一起断掉；容器独立 netns 就没有这个问题。
 
 `/etc/campus-keepalive/config.env`：
@@ -169,22 +173,22 @@ sudo journalctl -u campus-keepalive.service -n 50 --no-pager
 | `--force-login`（仅 HTTP 参数 MAC） | `code 0 Success`，出口可用 |
 | 在线时重登录续期 | `code 0`，日志 `续期成功 userip=172.34.x.x`，不断网 |
 | `--logout` 注销 | `code 0`，随即整条出口离线 |
-| 掉线后自动恢复 | 下一轮 timer（60s）识别 302 并自动登录，日志 `自动登录成功，网络已恢复`，外网 301 |
+| 离线后自动恢复 | 下一轮 timer（60s）识别 302 并自动登录，日志 `自动登录成功，网络已恢复`，外网 301 |
 | 告警通道 | webhook 本地监听收到 `{"title":"校园网保活·测试","msg":"…"}` |
 | Kuma 告警（经隧道） | `--test-alert` → `已通过 kuma 发送`；`--logout` 后 60s 内自动重登并推「已恢复」 |
 | Kuma 心跳 | 在线每轮上报，本地抓包实测 URL 为 `?status=up&msg=%E5%9C%A8%E7%BA%BF(<出口IP>)&ping=` |
-| 并发保护 | 定时任务撞车打印 `上一轮仍在运行，跳过`；手动命令最多等 20 秒拿锁，不会静默无输出 |
+| 并发保护 | 两轮任务重叠时打印 `上一轮仍在运行，跳过`；手动命令最多等 20 秒拿锁，不会静默无输出 |
 
 ## 故障排查
 
 | 现象 | 处理 |
 |---|---|
-| 一直「网络不可达」 | 先 ping 网关，路由器没电/掉线；恢复后自动继续 |
+| 一直「网络不可达」 | 先 ping 网关，多为路由器断电或掉线；恢复后自动继续 |
 | 登录返回 242 / 其他 code | `--logout` 后 `--force-login`；确认账号没在别处占满（校园网一般最多 3 台） |
 | 返回成功但仍离线 | 出口 `wlanuserip` 变了：脚本每轮自动取，若持续失败看日志里的 `userip` |
 | 告警收不到 | `ALERT_TYPE`/`ALERT_URL` 是否填错；`--test-alert` 看输出；看 log 里「告警发送失败」 |
 | 想验证自动登录 | `--logout` 断网 → 等下一轮 timer（≤60s）→ 看 log 出现「自动登录成功」 |
-| log 出现「HTTP 探测无响应(code=000)但网关可达」 | 已按掉线处理并发起重认证；若反复出现，检查 `PROBE_URL` 是否被墙/被劫持 |
+| log 出现「HTTP 探测无响应(code=000)但网关可达」 | 已按离线处理并发起重认证；若反复出现，检查 `PROBE_URL` 是否被拦截/被劫持 |
 | log 出现「网络不可达…路由器可能掉线」 | 网关也 ping 不通，属于 LAN/路由器问题，脚本只退避不重认证 |
 
 ## 免责声明
